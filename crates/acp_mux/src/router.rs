@@ -4,8 +4,8 @@ use smol::channel::Sender;
 use std::{collections::HashMap, mem, time::SystemTime};
 
 use crate::{
-    AGENTS_METHOD, Config, HISTORY_METHOD, META_KEY, PROTOCOL_VERSION, SESSIONS_CHANGED_METHOD,
-    SET_TITLE_METHOD, TURN_STATE_METHOD,
+    AGENTS_METHOD, Config, HISTORY_METHOD, META_KEY, PROTOCOL_VERSION, READ_FILE_METHOD,
+    SESSIONS_CHANGED_METHOD, SET_TITLE_METHOD, TURN_STATE_METHOD,
     agent::{
         AgentId, AgentKey, AgentLauncher, AgentState, CallKind, InitState, PendingAgentRequest,
         PendingCall, client_initialize_response, daemon_initialize_params,
@@ -14,6 +14,7 @@ use crate::{
         AgentSpec, AgentSummary, ControlRequest, KillResponse, KillTarget, ListResponse,
         ShutdownResponse,
     },
+    files,
     notify::Notice,
     session::{MuxSession, QueuedPrompt, RunningTurn, TurnState},
 };
@@ -587,6 +588,7 @@ impl Router {
             "session/prompt" => self.handle_prompt(client, client_agent, id, params, message),
             SET_TITLE_METHOD => self.handle_set_title(client, id, &params),
             HISTORY_METHOD => self.handle_history(client, id, &params),
+            READ_FILE_METHOD => self.handle_read_file(client, id, &params),
             _ => {
                 let session_id = session_id_of(&params);
                 let key = session_id
@@ -711,6 +713,52 @@ impl Router {
         );
     }
 
+    /// Answers [`READ_FILE_METHOD`] off the router's thread, since a file can
+    /// be slow to read, such as on a network mount.
+    fn handle_read_file(&mut self, client: ClientId, id: Value, params: &Value) {
+        let Some(cwd) = session_id_of(params)
+            .and_then(|session_id| self.session_key(client, &session_id))
+            .and_then(|key| self.sessions.get(&key))
+            .map(|session| session.cwd.clone())
+        else {
+            Self::send_to_client(
+                &self.clients,
+                client,
+                error_message(id, INVALID_PARAMS, "Unknown session"),
+            );
+            return;
+        };
+        let Some(outgoing) = self
+            .clients
+            .get(&client)
+            .map(|state| state.outgoing.clone())
+        else {
+            return;
+        };
+        let path = params
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        smol::spawn(async move {
+            let result = smol::unblock(move || {
+                let path = files::resolve(&cwd, &path, &paths::home_dir())?;
+                files::read_text(&path)
+            })
+            .await;
+            let message = match result {
+                Ok(file) => response_message(id, file),
+                Err(error) => json!({"jsonrpc": "2.0", "id": id, "error": {
+                    "code": INVALID_PARAMS,
+                    "message": error.message(),
+                    "data": {"kind": error.kind()},
+                }}),
+            };
+            outgoing.send(message).await.ok();
+        })
+        .detach();
+    }
+
     /// Observers cannot start agents or sessions, only use existing sessions.
     fn reject_observer(&self, client: ClientId, id: Value) {
         Self::send_to_client(
@@ -737,7 +785,7 @@ impl Router {
             },
             "agentInfo": {"name": "acp-mux", "version": self.version},
             "authMethods": [],
-            "_meta": {META_KEY: {"protocol": PROTOCOL_VERSION, "observer": true, "sessionLifecycle": true}},
+            "_meta": {META_KEY: {"protocol": PROTOCOL_VERSION, "observer": true, "sessionLifecycle": true, "readFile": true}},
         });
         Self::send_to_client(&self.clients, client, response_message(id, response));
     }
@@ -3791,6 +3839,83 @@ mod tests {
         assert_eq!(
             history(&mut harness, 2, json!({"sessionId": "s1", "before": 3})),
             error(not_loaded)
+        );
+    }
+
+    fn read_file(harness: &mut Harness, client: ClientId, params: Value) -> Value {
+        harness.from_client(
+            client,
+            json!({"jsonrpc": "2.0", "id": "read", "method": READ_FILE_METHOD, "params": params}),
+        );
+        // The file is read on another thread, so the answer comes a little later.
+        let receiver = &harness.clients[&client];
+        for _ in 0..500 {
+            if let Ok(message) = receiver.try_recv() {
+                return message;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("no answer within 5 seconds")
+    }
+
+    #[test]
+    fn observers_read_text_files_relative_to_the_session() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "# notes\n").unwrap();
+        std::fs::write(dir.path().join("lib.so"), b"\x7fELF\0").unwrap();
+        let mut harness = session_with_messages(1);
+        let key = ("claude".to_string(), "s1".to_string());
+        harness.router.sessions.get_mut(&key).unwrap().cwd = dir.path().to_string_lossy().into();
+        harness.observe(2);
+        harness.from_client(
+            2,
+            json!({"jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {"protocolVersion": 1}}),
+        );
+        let initialized = harness.client_messages(2).remove(0);
+        assert_eq!(initialized["result"]["_meta"][META_KEY]["readFile"], true);
+
+        let file = read_file(
+            &mut harness,
+            2,
+            json!({"sessionId": "s1", "path": "notes.md"}),
+        );
+        assert_eq!(file["result"]["content"], "# notes\n");
+        assert_eq!(
+            file["result"]["path"],
+            dir.path().join("notes.md").to_string_lossy().as_ref()
+        );
+        let absolute = dir.path().join("sub/../notes.md");
+        let file = read_file(
+            &mut harness,
+            2,
+            json!({"sessionId": "s1", "path": absolute.to_string_lossy()}),
+        );
+        assert_eq!(file["result"]["truncated"], false);
+
+        let binary = read_file(
+            &mut harness,
+            2,
+            json!({"sessionId": "s1", "path": "lib.so"}),
+        );
+        assert_eq!(binary["error"]["data"]["kind"], "binary");
+        let missing = read_file(
+            &mut harness,
+            2,
+            json!({"sessionId": "s1", "path": "gone.md"}),
+        );
+        assert_eq!(missing["error"]["data"]["kind"], "notFound");
+
+        harness.from_client(
+            2,
+            json!({"jsonrpc": "2.0", "id": "read", "method": READ_FILE_METHOD, "params": {"sessionId": "missing", "path": "/etc/hosts"}}),
+        );
+        assert_eq!(
+            harness.client_messages(2),
+            vec![error_message(
+                json!("read"),
+                INVALID_PARAMS,
+                "Unknown session"
+            )]
         );
     }
 }

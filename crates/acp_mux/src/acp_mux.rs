@@ -8,6 +8,7 @@ mod attach;
 mod control;
 mod daemon;
 mod deleted_sessions;
+mod files;
 mod gateway;
 mod notify;
 mod router;
@@ -35,6 +36,10 @@ pub const SET_TITLE_METHOD: &str = "_zed.dev/acpMux/set_title";
 /// client observes, for clients that loaded only its latest entries by passing
 /// `_meta["zed.dev/acpMux"].history.tail` to `session/load`.
 pub const HISTORY_METHOD: &str = "_zed.dev/acpMux/history";
+/// Method of the extension request that returns a text file on the host, for
+/// observers that preview files an agent mentions. A relative path is relative
+/// to the working directory of the session named by `sessionId`.
+pub const READ_FILE_METHOD: &str = "_zed.dev/acpMux/read_file";
 /// Key in the `_meta` of the `initialize` response that marks a muxed agent.
 pub const META_KEY: &str = "zed.dev/acpMux";
 
