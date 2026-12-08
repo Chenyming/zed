@@ -86,12 +86,12 @@ export ZED_RELEASE_CHANNEL="$channel"
 export ZED_REMOTE_SERVER_VERSION=""
 
 target_dir="${CARGO_TARGET_DIR:-target}"
-binary_path="${target_dir}/${target_triple}/release/remote_server"
+binary_path="${target_dir}/${target_triple}/release/remote-server"
 
 build_arguments=(
     --config .cargo/bundle-config.toml
     build --release --locked
-    --package remote_server --bin remote_server
+    --package remote_server --bin remote-server
     --target "$target_triple" --target-dir "$target_dir"
 )
 if [[ -n "$jobs" ]]; then

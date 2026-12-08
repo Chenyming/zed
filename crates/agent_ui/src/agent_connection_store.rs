@@ -104,8 +104,7 @@ impl AgentConnectionStore {
         metadata: &crate::thread_metadata_store::ThreadMetadata,
         cx: &mut Context<Self>,
     ) -> Task<Result<SessionDeletionOutcome>> {
-        if !metadata
-            .matches_remote_connection(self.project.read(cx).remote_connection_options(cx).as_ref())
+        if !metadata.matches_remote_connection(self.project.read(cx).remote_connection_options(cx))
         {
             return Task::ready(Err(anyhow::anyhow!(
                 "The agent connection belongs to a different machine"
@@ -424,7 +423,9 @@ impl AgentConnectionStore {
                     this.owned_connections
                         .retain(|connection| connection.strong_count() > 0);
                     this.owned_connections.push(Rc::downgrade(&connection));
-                    if let Some(task) = crate::mux_session_sync::watch(&connection, &this.project, cx) {
+                    if let Some(task) =
+                        crate::mux_session_sync::watch(&connection, &this.project, cx)
+                    {
                         this.session_sync_tasks
                             .retain(|(connection, _)| connection.strong_count() > 0);
                         this.session_sync_tasks

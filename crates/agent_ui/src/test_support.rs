@@ -1,5 +1,5 @@
 use acp_thread::{AgentConnection, StubAgentConnection};
-use agent_client_protocol::schema::v2 as acp;
+use agent_client_protocol::v2::schema as acp;
 use agent_servers::{AgentServer, AgentServerDelegate};
 use gpui::{
     App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
@@ -128,7 +128,7 @@ pub fn init_test(cx: &mut TestAppContext) {
                 content
                     .agent
                     .get_or_insert_default()
-                    .auto_generate_thread_title = Some(true);
+                    .auto_generate_thread_titles = Some(true);
             });
         });
         start_new_threads_with_last_used_agent(cx);

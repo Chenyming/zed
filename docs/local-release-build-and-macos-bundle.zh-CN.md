@@ -66,7 +66,7 @@ target/aarch64-apple-darwin/release/cli
 ```
 
 启用 `--with-remote-server` 时，额外生成
-`target/aarch64-apple-darwin/release/remote_server`；完整打包还生成
+`target/aarch64-apple-darwin/release/remote-server`；完整打包还生成
 `target/zed-remote-server-macos-aarch64.gz`。
 
 ## 补全 DMG 许可协议

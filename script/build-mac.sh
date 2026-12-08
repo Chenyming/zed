@@ -196,7 +196,7 @@ if [[ "$mode" == "binaries" ]]; then
     set -- "target/${TARGET_TRIPLE}/release/zed" "target/${TARGET_TRIPLE}/release/cli" \
         "target/${TARGET_TRIPLE}/release/zed-acp-mux"
     if [[ "$build_remote_server" == true ]]; then
-        set -- "$@" "target/${TARGET_TRIPLE}/release/remote_server"
+        set -- "$@" "target/${TARGET_TRIPLE}/release/remote-server"
     fi
     ls -lh "$@"
     exit 0

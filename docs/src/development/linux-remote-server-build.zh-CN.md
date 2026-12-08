@@ -58,7 +58,7 @@ release 配置保留了调试信息（`debug = "limited"`），直接编译出�
 | ------------------------------------------------------------ | -------------------------------------- |
 | `target/remote-server-dist/<target-triple>/remote_server`    | 去掉调试信息，用于上传和部署           |
 | `target/remote-server-dist/<target-triple>/remote_server.gz` | 上面文件的 gzip 压缩包，体积最小       |
-| `target/<target-triple>/release/remote_server`               | 未去掉调试信息，仅用于本地调试和符号化 |
+| `target/<target-triple>/release/remote-server`               | 未去掉调试信息，仅用于本地调试和符号化 |
 
 objcopy 依次查找 `llvm-objcopy`、`llvm-objcopy-<版本>`、Rust 工具链自带的
 `rust-objcopy` / `llvm-objcopy`，最后才使用 GNU `objcopy`。较旧发行版的 GNU objcopy
@@ -81,7 +81,7 @@ objcopy 依次查找 `llvm-objcopy`、`llvm-objcopy-<版本>`、Rust 工具链�
 ## 在 macOS 上去掉调试信息 {#strip-on-macos}
 
 如果拿到的是未去掉调试信息的产物（例如用 `--no-strip` 编译，或复制了
-`target/<target-triple>/release/remote_server`），可以在 Mac 上处理：
+`target/<target-triple>/release/remote-server`），可以在 Mac 上处理：
 
 ```sh
 ./script/strip-remote-server.sh ~/Downloads/remote_server

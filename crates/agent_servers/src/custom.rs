@@ -1,6 +1,6 @@
 use crate::{AgentServer, AgentServerDelegate, load_proxy_env};
 use acp_thread::AgentConnection;
-use agent_client_protocol::schema::v2 as acp_v2;
+use agent_client_protocol::v2::schema as acp_v2;
 use anyhow::{Context as _, Result};
 use collections::HashSet;
 use fs::Fs;
@@ -275,7 +275,8 @@ impl AgentServer for CustomAgentServer {
             let command = if project.read_with(cx, |project, _| project.is_local()) {
                 let agent_id = agent_id.clone();
                 cx.background_spawn(async move {
-                    let mut command = command;
+                    let mut resolved = command;
+                    let command = &mut resolved.command;
                     let key_env = command
                         .env
                         .iter()
@@ -289,7 +290,7 @@ impl AgentServer for CustomAgentServer {
                         command.path = path;
                         command.args = args;
                     }
-                    anyhow::Ok(command)
+                    anyhow::Ok(resolved)
                 })
                 .await?
             } else {

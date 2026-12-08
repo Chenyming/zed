@@ -31,7 +31,7 @@ pub(crate) fn watch(
     }
     let list = connection.session_list(cx)?;
     let agent_id = connection.agent_id();
-    let remote_connection = project.read(cx).remote_connection_options(cx);
+    let remote_connection = project.read(cx).remote_connection_options(cx).cloned();
     watch_list(&list, agent_id, remote_connection, cx)
 }
 
@@ -46,6 +46,12 @@ fn watch_list(
     // a replaced transport alive. Its event receiver closes with that transport.
     let list = Rc::downgrade(list);
     Some(cx.spawn(async move |cx| {
+        let reload = cx.update(|cx| {
+            ThreadMetadataStore::try_global(cx).map(|store| store.read(cx).reload_task())
+        });
+        if let Some(reload) = reload {
+            reload.await;
+        }
         let mut retry = true;
         loop {
             if retry {
@@ -324,6 +330,7 @@ mod tests {
         crate::conversation_view::tests::init_test(cx);
         let agent: AgentId = "test-agent".into();
         let store = cx.read(ThreadMetadataStore::global);
+        store.read_with(cx, |store, _| store.reload_task()).await;
         cx.update(|cx| {
             apply_update(creation(), &agent, None, cx);
         });
@@ -380,6 +387,7 @@ mod tests {
         crate::conversation_view::tests::init_test(cx);
         let agent: AgentId = "test-agent".into();
         let store = cx.read(ThreadMetadataStore::global);
+        store.read_with(cx, |store, _| store.reload_task()).await;
         cx.update(|cx| {
             apply_update(creation(), &agent, None, cx);
             apply_update(creation(), &agent, None, cx);
