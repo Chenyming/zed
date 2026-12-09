@@ -22,6 +22,36 @@ thread_local! {
     static STUB_AGENT_CONNECTION: RefCell<Option<StubAgentConnection>> = const { RefCell::new(None) };
 }
 
+/// Produces an SDK-originated disconnect while a delete request is pending.
+pub async fn delete_session_transport_error() -> agent_client_protocol::Error {
+    use agent_client_protocol::{UntypedMessage, UntypedRole};
+    use futures::StreamExt as _;
+
+    let (client, mut peer) = agent_client_protocol::Channel::duplex();
+    let driver = UntypedRole
+        .builder()
+        .connect_with(client, async |connection| {
+            let request = UntypedMessage::new(
+                "session/delete",
+                serde_json::json!({"sessionId": "disconnected-session"}),
+            )?;
+            connection.send_request(request).block_task().await
+        });
+    let close_peer = async move {
+        let received_request = peer.rx.next().await.is_some();
+        drop(peer);
+        received_request
+    };
+    let (result, received_request) = futures::join!(driver, close_peer);
+    let error = result.expect_err("transport EOF must fail the pending delete");
+    assert!(
+        received_request,
+        "client must send the delete request: {error:#}"
+    );
+    assert!(agent_client_protocol::is_incoming_transport_closed(&error));
+    error
+}
+
 /// Registers a `StubAgentConnection` that will be used by `Agent::Stub`.
 ///
 /// Returns the same connection so callers can hold onto it and control

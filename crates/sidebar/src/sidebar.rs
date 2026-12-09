@@ -5129,6 +5129,69 @@ impl Sidebar {
         }
     }
 
+    fn workspace_for_thread_deletion(
+        &self,
+        metadata: &ThreadMetadata,
+        cx: &App,
+    ) -> Option<Entity<Workspace>> {
+        let active_workspace = self.active_workspace(cx);
+        thread_worktree_archive::all_workspaces_including(
+            self.multi_workspace.upgrade().as_ref(),
+            cx,
+        )
+        .into_iter()
+        .filter_map(|workspace| {
+            let project = workspace.read(cx).project().read(cx);
+            if !metadata.matches_remote_connection(project.remote_connection_options(cx)) {
+                return None;
+            }
+            let conversation = workspace
+                .read(cx)
+                .panel::<AgentPanel>(cx)
+                .and_then(|panel| {
+                    panel
+                        .read(cx)
+                        .conversation_view_for_id(&metadata.thread_id, cx)
+                        .cloned()
+                })
+                .filter(|view| view.read(cx).agent_key().id() == metadata.agent_id);
+            let loading = conversation
+                .as_ref()
+                .is_some_and(|view| view.read(cx).is_loading());
+            // Even an interrupted session/new must settle before its local record can be removed.
+            if project.is_disconnected(cx) && !(loading && metadata.session_id.is_none()) {
+                return None;
+            }
+            let has_live_thread = conversation.as_ref().is_some_and(|view| {
+                view.read(cx)
+                    .root_thread_view()
+                    .is_some_and(|view| !view.read(cx).thread.read(cx).is_observation_closed())
+            });
+            if conversation.is_none()
+                && !metadata.folder_paths().paths().iter().all(|path| {
+                    workspace
+                        .read(cx)
+                        .root_paths(cx)
+                        .iter()
+                        .any(|root| root.as_ref() == path)
+                })
+            {
+                return None;
+            }
+            let priority = if has_live_thread {
+                0
+            } else if loading {
+                1
+            } else {
+                2
+            };
+            let inactive = active_workspace.as_ref() != Some(&workspace);
+            Some((priority, inactive, workspace))
+        })
+        .min_by_key(|(priority, inactive, _)| (*priority, *inactive))
+        .map(|(_, _, workspace)| workspace)
+    }
+
     fn delete_thread_by_id(
         &mut self,
         thread_id: ThreadId,
@@ -5146,22 +5209,7 @@ impl Sidebar {
             return;
         };
         let agent = Agent::from(metadata.agent_id.clone());
-        let workspace = thread_worktree_archive::all_workspaces_including(
-            self.multi_workspace.upgrade().as_ref(),
-            cx,
-        )
-        .into_iter()
-        .find(|workspace| {
-            let project = workspace.read(cx).project().read(cx);
-            metadata.matches_remote_connection(project.remote_connection_options(cx))
-                && metadata.folder_paths().paths().iter().all(|path| {
-                    workspace
-                        .read(cx)
-                        .root_paths(cx)
-                        .iter()
-                        .any(|root| root.as_ref() == path)
-                })
-        });
+        let workspace = self.workspace_for_thread_deletion(&metadata, cx);
 
         if !agent.is_native() && metadata.session_id.is_some() && workspace.is_none() {
             let Some(multi_workspace) = self.multi_workspace.upgrade() else {
@@ -5174,9 +5222,20 @@ impl Sidebar {
                 metadata.remote_connection.clone(),
             );
             let task = multi_workspace.update(cx, |multi_workspace, cx| {
+                if let Some(host) = key.host().cloned() {
+                    return multi_workspace.create_remote_workspace(
+                        metadata.folder_paths().clone(),
+                        host,
+                        Some(key),
+                        |options, window, cx| connect_remote(active_workspace, options, window, cx),
+                        None,
+                        window,
+                        cx,
+                    );
+                }
                 multi_workspace.find_or_create_workspace(
                     metadata.folder_paths().clone(),
-                    key.host().cloned(),
+                    None,
                     Some(key.clone()),
                     |options, window, cx| connect_remote(active_workspace, options, window, cx),
                     None,
@@ -5217,6 +5276,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) {
         let thread_id = metadata.thread_id;
+        let mut preferred_thread = None;
         if !Agent::from(metadata.agent_id.clone()).is_native()
             && let Some(conversation_view) = workspace
                 .as_ref()
@@ -5252,8 +5312,9 @@ impl Sidebar {
                 return;
             }
             if let Some(thread_view) = conversation_view.read(cx).root_thread_view() {
-                metadata.session_id =
-                    Some(thread_view.read(cx).thread.read(cx).session_id().clone());
+                let thread = thread_view.read(cx).thread.clone();
+                metadata.session_id = Some(thread.read(cx).session_id().clone());
+                preferred_thread = Some(thread);
             }
         }
         let mut deletion_connection_store = None;
@@ -5283,8 +5344,14 @@ impl Sidebar {
                         let project = workspace.read(cx).project().clone();
                         cx.new(|cx| AgentConnectionStore::new(project, cx))
                     });
-                let task =
-                    connection_store.update(cx, |store, cx| store.delete_session(&metadata, cx));
+                log::info!(
+                    "Selected workspace for agent session deletion: thread={thread_id:?} session={session_id} workspace={:?} store={:?}",
+                    workspace.entity_id(),
+                    connection_store.entity_id(),
+                );
+                let task = connection_store.update(cx, |store, cx| {
+                    store.delete_session(&metadata, preferred_thread, cx)
+                });
                 deletion_connection_store = Some(connection_store);
                 task
             }

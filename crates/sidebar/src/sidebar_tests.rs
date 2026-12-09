@@ -10782,6 +10782,155 @@ async fn test_delete_thread_failure_keeps_metadata_for_retry(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+async fn test_delete_thread_prefers_owning_view_over_workspace_and_cache(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/project", cx).await;
+    let other_project = project::Project::test(
+        project.read_with(cx, |project, _| project.fs().clone()),
+        [Path::new("/project")],
+        cx,
+    )
+    .await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let (sidebar, old_panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let old_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let owner_workspace = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(other_project, window, cx)
+    });
+    let owner_panel = add_agent_panel(&owner_workspace, cx);
+    let agent_id = AgentId::new("reconnected-deletion-test");
+    let connection = StubAgentConnection::new()
+        .with_agent_id(agent_id.clone())
+        .with_session_deletion();
+    open_thread_with_custom_connection(&owner_panel, connection.clone(), cx);
+    let session_id = active_session_id(&owner_panel, cx);
+    let thread_id = active_thread_id(&owner_panel, cx);
+    let wrong_connection = StubAgentConnection::new()
+        .with_agent_id(agent_id.clone())
+        .with_session_deletion();
+    for panel in [&old_panel, &owner_panel] {
+        let entry = panel
+            .read_with(cx, |panel, _| panel.connection_store().clone())
+            .update(cx, |store, cx| {
+                store.restart_connection(
+                    Agent::from(agent_id.clone()),
+                    Rc::new(
+                        agent_ui::test_support::StubAgentServer::new(wrong_connection.clone())
+                            .with_connection_agent_id(),
+                    ),
+                    cx,
+                )
+            });
+        entry
+            .read_with(cx, |entry, _| entry.wait_for_connection())
+            .await
+            .expect("cached connection");
+    }
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(old_workspace, None, window, cx)
+    });
+    cx.run_until_parked();
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        let metadata = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry(thread_id)
+            .expect("metadata")
+            .clone();
+        assert_eq!(
+            sidebar.workspace_for_thread_deletion(&metadata, cx),
+            Some(owner_workspace.clone())
+        );
+        sidebar.delete_thread_by_id(thread_id, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(connection.deleted_sessions(), vec![session_id]);
+    assert!(wrong_connection.deleted_sessions().is_empty());
+    cx.read(|cx| {
+        assert!(
+            ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(thread_id)
+                .is_none()
+        )
+    });
+}
+
+#[gpui::test]
+async fn test_delete_thread_transport_failure_retries_with_new_connection(cx: &mut TestAppContext) {
+    let project = init_test_project_with_agent_panel("/project", cx).await;
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+    let (sidebar, panel) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let agent_id = AgentId::new("delete-retry-test");
+    let failed = StubAgentConnection::new()
+        .with_agent_id(agent_id.clone())
+        .with_session_deletion();
+    open_thread_with_custom_connection(&panel, failed.clone(), cx);
+    let session_id = active_session_id(&panel, cx);
+    let thread_id = active_thread_id(&panel, cx);
+    let thread = panel.read_with(cx, |panel, cx| {
+        panel
+            .active_conversation_view()
+            .expect("conversation")
+            .read(cx)
+            .root_thread_view()
+            .expect("thread view")
+            .read(cx)
+            .thread
+            .clone()
+    });
+    failed.set_next_delete_error(
+        agent_ui::test_support::delete_session_transport_error()
+            .await
+            .into(),
+    );
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        sidebar.delete_thread_by_id(thread_id, window, cx)
+    });
+    cx.run_until_parked();
+    assert!(thread.read_with(cx, |thread, _| thread.is_observation_closed()));
+    let store = panel.read_with(cx, |panel, _| panel.connection_store().clone());
+    store.read_with(cx, |store, cx| {
+        assert!(store.entry(&Agent::from(agent_id.clone())).is_none());
+        assert!(
+            ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(thread_id)
+                .is_some()
+        );
+    });
+    let replacement = StubAgentConnection::new()
+        .with_agent_id(agent_id.clone())
+        .with_session_deletion();
+    let entry = store.update(cx, |store, cx| {
+        store.request_connection(
+            Agent::from(agent_id),
+            Rc::new(
+                agent_ui::test_support::StubAgentServer::new(replacement.clone())
+                    .with_connection_agent_id(),
+            ),
+            cx,
+        )
+    });
+    entry
+        .read_with(cx, |entry, _| entry.wait_for_connection())
+        .await
+        .expect("new connection");
+    cx.simulate_prompt_answer("Retry");
+    cx.run_until_parked();
+    assert!(failed.deleted_sessions().is_empty());
+    assert_eq!(replacement.deleted_sessions(), vec![session_id]);
+    cx.read(|cx| {
+        assert!(
+            ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(thread_id)
+                .is_none()
+        )
+    });
+}
+
+#[gpui::test]
 async fn test_delete_thread_without_agent_support_removes_metadata(cx: &mut TestAppContext) {
     let project = init_test_project_with_agent_panel("/project", cx).await;
     let (multi_workspace, cx) =
@@ -15465,6 +15614,139 @@ async fn test_remote_delete_thread_with_active_connection(
         !entries.iter().any(|e| e.contains("Worktree Thread")),
         "deleted worktree thread should be absent from sidebar: {entries:?}"
     );
+}
+
+#[gpui::test]
+async fn test_delete_thread_skips_disconnected_remote_workspace(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+    server_cx.update(|cx| release_channel::init(semver::Version::new(0, 0, 0), cx));
+    let app_state = cx.update(|cx| {
+        let app_state = workspace::AppState::test(cx);
+        workspace::init(app_state.clone(), cx);
+        app_state
+    });
+    let server_fs = FakeFs::new(server_cx.executor());
+    server_fs
+        .insert_tree("/project", serde_json::json!({"user.txt": "keep"}))
+        .await;
+    let (old_project, _old_headless, options) = start_remote_project(
+        &server_fs,
+        Path::new("/project"),
+        &app_state,
+        None,
+        cx,
+        server_cx,
+    )
+    .await;
+    cx.update(|cx| <dyn fs::Fs>::set_global(app_state.fs.clone(), cx));
+    let (multi_workspace, cx) =
+        cx.add_window_view(|window, cx| MultiWorkspace::test_new(old_project.clone(), window, cx));
+    let (sidebar, _) = setup_sidebar_with_agent_panel(&multi_workspace, cx);
+    let old_workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+    let old_client = old_project.read_with(cx, |project, _| {
+        project.remote_client().expect("old client")
+    });
+    old_client.update(cx, |client, cx| client.force_server_not_running(cx));
+    assert!(old_project.read_with(cx, |project, cx| project.is_disconnected(cx)));
+    cx.run_until_parked();
+    let (new_project, _new_headless, _) = start_remote_project(
+        &server_fs,
+        Path::new("/project"),
+        &app_state,
+        Some(&options),
+        cx,
+        server_cx,
+    )
+    .await;
+    let session_id = acp::SessionId::new("reconnected-session");
+    let metadata = cx.read(|cx| ThreadMetadata {
+        thread_id: ThreadId::new(),
+        session_id: Some(session_id.clone()),
+        agent_id: AgentId::new("remote-delete-routing-test"),
+        title: Some("Reconnected thread".into()),
+        title_override: None,
+        updated_at: Utc::now(),
+        created_at: None,
+        interacted_at: None,
+        worktree_paths: old_project.read(cx).worktree_paths(cx),
+        archived: false,
+        remote_connection: Some(options.clone()),
+    });
+    sidebar.read_with(cx, |sidebar, cx| {
+        assert!(
+            sidebar
+                .workspace_for_thread_deletion(&metadata, cx)
+                .is_none()
+        );
+    });
+    // A canceled fresh connection must not fall back to the old same-path workspace.
+    let canceled = multi_workspace
+        .update_in(cx, |mw, window, cx| {
+            mw.create_remote_workspace(
+                metadata.folder_paths().clone(),
+                options,
+                None,
+                |_, _, _| Task::ready(Ok(None)),
+                None,
+                window,
+                cx,
+            )
+        })
+        .await;
+    assert!(canceled.is_err());
+    let new_workspace = multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.test_add_workspace(new_project.clone(), window, cx)
+    });
+    let panel = add_agent_panel(&new_workspace, cx);
+    let connection = StubAgentConnection::new()
+        .with_agent_id(metadata.agent_id.clone())
+        .with_session_deletion();
+    let entry = panel
+        .read_with(cx, |panel, _| panel.connection_store().clone())
+        .update(cx, |store, cx| {
+            store.request_connection(
+                Agent::from(metadata.agent_id.clone()),
+                Rc::new(
+                    agent_ui::test_support::StubAgentServer::new(connection.clone())
+                        .with_connection_agent_id(),
+                ),
+                cx,
+            )
+        });
+    entry
+        .read_with(cx, |entry, _| entry.wait_for_connection())
+        .await
+        .expect("new connection");
+    cx.update(|_, cx| {
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| store.save(metadata.clone(), cx))
+    });
+    multi_workspace.update_in(cx, |mw, window, cx| {
+        mw.activate(old_workspace, None, window, cx)
+    });
+    cx.run_until_parked();
+    let files_before = server_fs.files_with_contents(Path::new("/"));
+    sidebar.update_in(cx, |sidebar, window, cx| {
+        assert_eq!(
+            sidebar.workspace_for_thread_deletion(&metadata, cx),
+            Some(new_workspace)
+        );
+        sidebar.delete_thread_by_id(metadata.thread_id, window, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(connection.deleted_sessions(), vec![session_id]);
+    assert_eq!(server_fs.files_with_contents(Path::new("/")), files_before);
+    cx.read(|cx| {
+        assert!(
+            ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entry(metadata.thread_id)
+                .is_none()
+        )
+    });
 }
 
 #[gpui::test]

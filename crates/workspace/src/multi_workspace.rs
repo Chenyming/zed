@@ -1248,6 +1248,33 @@ impl MultiWorkspace {
             );
         };
 
+        self.create_remote_workspace(
+            paths,
+            connection_options,
+            provisional_project_group_key,
+            connect_remote,
+            source_workspace,
+            window,
+            cx,
+        )
+    }
+
+    // Callers that have excluded disconnected workspaces must not reuse them by path again.
+    pub fn create_remote_workspace(
+        &mut self,
+        paths: PathList,
+        connection_options: RemoteConnectionOptions,
+        provisional_project_group_key: Option<ProjectGroupKey>,
+        connect_remote: impl FnOnce(
+            RemoteConnectionOptions,
+            &mut Window,
+            &mut Context<Self>,
+        ) -> Task<Result<Option<Entity<remote::RemoteClient>>>>
+        + 'static,
+        source_workspace: Option<WeakEntity<Workspace>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Entity<Workspace>>> {
         let app_state = self.workspace().read(cx).app_state().clone();
         let window_handle = window.window_handle().downcast::<MultiWorkspace>();
         let connect_task = connect_remote(connection_options.clone(), window, cx);

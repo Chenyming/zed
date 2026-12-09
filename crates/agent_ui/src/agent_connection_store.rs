@@ -1,6 +1,6 @@
 use std::rc::{Rc, Weak};
 
-use acp_thread::{AgentConnection, LoadError};
+use acp_thread::{AcpThread, AgentConnection, LoadError};
 use agent_servers::{AcpConnection, AcpDebugMessage, AcpV2Connection};
 use agent_servers::{AgentServer, AgentServerDelegate};
 use anyhow::Result;
@@ -9,6 +9,7 @@ use futures::{FutureExt, future::Shared};
 use gpui::{App, AppContext, Context, Entity, EventEmitter, SharedString, Subscription, Task};
 
 use project::{AgentServerStore, AgentServersUpdated, Project};
+use util::ResultExt as _;
 use watch::Receiver;
 
 use crate::Agent;
@@ -102,6 +103,7 @@ impl AgentConnectionStore {
     pub fn delete_session(
         &mut self,
         metadata: &crate::thread_metadata_store::ThreadMetadata,
+        preferred_thread: Option<Entity<AcpThread>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<SessionDeletionOutcome>> {
         if !metadata.matches_remote_connection(self.project.read(cx).remote_connection_options(cx))
@@ -113,20 +115,61 @@ impl AgentConnectionStore {
         let Some(session_id) = metadata.session_id.clone() else {
             return Task::ready(Ok(SessionDeletionOutcome::Deleted));
         };
+        if self.project.read(cx).is_disconnected(cx) {
+            return Task::ready(Err(anyhow::anyhow!("The thread's project is disconnected")));
+        }
         let agent = Agent::from(metadata.agent_id.clone());
-        let server = agent.server(<dyn fs::Fs>::global(cx), agent::ThreadStore::global(cx));
-        let entry = if self
-            .entries
-            .get(&agent)
-            .is_some_and(|entry| matches!(entry.read(cx), AgentConnectionEntry::Error { .. }))
-        {
-            self.restart_connection(agent, server, cx)
+        let preferred_connection = if let Some(thread) = preferred_thread.as_ref() {
+            let thread = thread.read(cx);
+            if thread.project() != &self.project
+                || thread.connection().agent_id() != metadata.agent_id
+                || thread.session_id() != &session_id
+            {
+                return Task::ready(Err(anyhow::anyhow!(
+                    "The agent connection does not belong to the requested thread"
+                )));
+            }
+            let connection = thread.connection().clone();
+            if thread.is_observation_closed() {
+                self.invalidate_connection(&agent, &connection, cx);
+                None
+            } else {
+                Some(connection)
+            }
         } else {
-            self.request_connection(agent, server, cx)
+            None
         };
-        let connection = entry.read(cx).wait_for_connection();
-        cx.spawn(async move |_this, cx| {
+        let source = if preferred_connection.is_some() {
+            "thread"
+        } else {
+            "cache"
+        };
+        let connection = if let Some(connection) = preferred_connection {
+            Task::ready(Ok(AgentConnectedState { connection })).shared()
+        } else {
+            let server = agent.server(<dyn fs::Fs>::global(cx), agent::ThreadStore::global(cx));
+            let entry =
+                if self.entries.get(&agent).is_some_and(|entry| {
+                    matches!(entry.read(cx), AgentConnectionEntry::Error { .. })
+                }) {
+                    self.restart_connection(agent.clone(), server, cx)
+                } else {
+                    self.request_connection(agent.clone(), server, cx)
+                };
+            entry.read(cx).wait_for_connection()
+        };
+        let thread_id = metadata.thread_id;
+        let store_id = cx.entity_id();
+        cx.spawn(async move |this, cx| {
             let state = connection.await?;
+            anyhow::ensure!(
+                state.connection.agent_id() == agent.id(),
+                "The agent connection belongs to a different agent"
+            );
+            log::info!(
+                "Deleting agent session: thread={thread_id:?} session={session_id} store={store_id:?} connection={:p} source={source}",
+                Rc::as_ptr(&state.connection),
+            );
             let task = cx.update(|cx| {
                 let Some(list) = state
                     .connection
@@ -140,9 +183,60 @@ impl AgentConnectionStore {
             let Some(task) = task else {
                 return Ok(SessionDeletionOutcome::Unsupported);
             };
-            task.await?;
+            if let Err(error) = task.await {
+                let disconnected = error
+                    .downcast_ref::<agent_client_protocol::Error>()
+                    .is_some_and(|error| {
+                        agent_client_protocol::is_incoming_transport_closed(error)
+                            || agent_client_protocol::is_connection_terminated(error)
+                    });
+                if disconnected {
+                    this.update(cx, |this, cx| {
+                        this.invalidate_connection(&agent, &state.connection, cx);
+                    })
+                    .log_err();
+                    if let Some(thread) = preferred_thread {
+                        thread.update(cx, |thread, cx| {
+                            if Rc::ptr_eq(thread.connection(), &state.connection) {
+                                thread.handle_connection_lost(cx);
+                            }
+                        });
+                    }
+                }
+                log::warn!(
+                    "Agent session deletion failed: thread={thread_id:?} session={session_id} store={store_id:?} connection={:p}: {error:#}",
+                    Rc::as_ptr(&state.connection),
+                );
+                return Err(error);
+            }
+            log::info!(
+                "Deleted agent session: thread={thread_id:?} session={session_id} store={store_id:?}"
+            );
             Ok(SessionDeletionOutcome::Deleted)
         })
+    }
+
+    fn invalidate_connection(
+        &mut self,
+        agent: &Agent,
+        connection: &Rc<dyn AgentConnection>,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self.entries.get(agent).is_some_and(|entry| {
+            let state = match entry.read(cx) {
+                AgentConnectionEntry::Connected(state) => Some(state),
+                AgentConnectionEntry::Connecting { connect_task } => {
+                    connect_task.peek().and_then(|result| result.as_ref().ok())
+                }
+                AgentConnectionEntry::Error { .. } => None,
+            };
+            state.is_some_and(|state| Rc::ptr_eq(&state.connection, connection))
+        });
+        // A failed request can complete after another view has already reconnected.
+        if matches {
+            self.entries.remove(agent);
+            cx.notify();
+        }
     }
 
     pub fn new(project: Entity<Project>, cx: &mut Context<Self>) -> Self {
@@ -448,6 +542,7 @@ impl AgentConnectionStore {
 mod tests {
     use super::*;
     use crate::conversation_view::tests::{StubAgentServer, init_test};
+    use crate::thread_metadata_store::ThreadMetadata;
     use acp_thread::StubAgentConnection;
     use fs::FakeFs;
     use gpui::TestAppContext;
@@ -459,6 +554,194 @@ mod tests {
             atomic::{AtomicBool, Ordering},
         },
     };
+
+    fn deletion_metadata(project: &Entity<Project>, cx: &App) -> ThreadMetadata {
+        ThreadMetadata {
+            thread_id: crate::ThreadId::new(),
+            session_id: Some("session-to-delete".into()),
+            agent_id: Agent::Stub.id(),
+            title: None,
+            title_override: None,
+            updated_at: chrono::Utc::now(),
+            created_at: None,
+            interacted_at: None,
+            worktree_paths: project.read(cx).worktree_paths(cx),
+            archived: false,
+            remote_connection: project.read(cx).remote_connection_options(cx).cloned(),
+        }
+    }
+
+    #[gpui::test]
+    async fn test_delete_session_uses_thread_connection(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        cx.update(|cx| {
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            agent::ThreadStore::init_global(cx);
+        });
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        let stale = StubAgentConnection::new().with_session_deletion();
+        let current = StubAgentConnection::new().with_session_deletion();
+        let connection: Rc<dyn AgentConnection> = Rc::new(current.clone());
+        let thread = cx
+            .update(|cx| {
+                connection.new_session(
+                    project.clone(),
+                    util::path_list::PathList::new(&[Path::new("/project")]),
+                    cx,
+                )
+            })
+            .await
+            .expect("current session");
+        let stale_entry = store.update(cx, |store, cx| {
+            let entry = cx.new(|_| {
+                AgentConnectionEntry::Connected(AgentConnectedState {
+                    connection: Rc::new(stale.clone()),
+                })
+            });
+            store.entries.insert(Agent::Stub, entry.clone());
+            entry
+        });
+        let metadata = cx.read(|cx| {
+            let mut metadata = deletion_metadata(&project, cx);
+            metadata.session_id = Some(thread.read(cx).session_id().clone());
+            metadata
+        });
+        let mut wrong_session = metadata.clone();
+        wrong_session.session_id = Some("another-session".into());
+        let mut wrong_agent = metadata.clone();
+        wrong_agent.agent_id = "another-agent".into();
+        for mismatched in [wrong_session, wrong_agent] {
+            assert!(
+                store
+                    .update(cx, |store, cx| {
+                        store.delete_session(&mismatched, Some(thread.clone()), cx)
+                    })
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(current.deleted_sessions().is_empty());
+        assert!(stale.deleted_sessions().is_empty());
+        let outcome = store
+            .update(cx, |store, cx| {
+                store.delete_session(&metadata, Some(thread), cx)
+            })
+            .await
+            .expect("delete on the current connection");
+        assert!(matches!(outcome, SessionDeletionOutcome::Deleted));
+        assert_eq!(
+            current.deleted_sessions(),
+            metadata.session_id.into_iter().collect::<Vec<_>>()
+        );
+        assert!(stale.deleted_sessions().is_empty());
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.entry(&Agent::Stub), Some(&stale_entry))
+        });
+    }
+
+    #[gpui::test]
+    async fn test_delete_session_disconnect_preserves_replacement(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        cx.update(|cx| {
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            agent::ThreadStore::init_global(cx);
+        });
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        for (initially_connecting, replacement_status) in [
+            (false, None),
+            (true, None),
+            (false, Some(false)),
+            (false, Some(true)),
+        ] {
+            let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+            let failed = StubAgentConnection::new().with_session_deletion();
+            failed.set_next_delete_error(
+                anyhow::Error::from(crate::test_support::delete_session_transport_error().await)
+                    .context("deleting session"),
+            );
+            let metadata = cx.read(|cx| deletion_metadata(&project, cx));
+            let deletion = store.update(cx, |store, cx| {
+                let entry = cx.new(|_| {
+                    let state = AgentConnectedState {
+                        connection: Rc::new(failed.clone()),
+                    };
+                    if initially_connecting {
+                        AgentConnectionEntry::Connecting {
+                            connect_task: Task::ready(Ok(state)).shared(),
+                        }
+                    } else {
+                        AgentConnectionEntry::Connected(state)
+                    }
+                });
+                store.entries.insert(Agent::Stub, entry);
+                store.delete_session(&metadata, None, cx)
+            });
+            let replacement = replacement_status.map(|connecting| {
+                store.update(cx, |store, cx| {
+                    let state = AgentConnectedState {
+                        connection: Rc::new(StubAgentConnection::new()),
+                    };
+                    let entry = cx.new(|_| {
+                        if connecting {
+                            AgentConnectionEntry::Connecting {
+                                connect_task: Task::ready(Ok(state)).shared(),
+                            }
+                        } else {
+                            AgentConnectionEntry::Connected(state)
+                        }
+                    });
+                    store.entries.insert(Agent::Stub, entry.clone());
+                    entry
+                })
+            });
+            assert!(deletion.await.is_err());
+            store.read_with(cx, |store, _| {
+                assert_eq!(store.entry(&Agent::Stub), replacement.as_ref());
+            });
+            assert!(failed.deleted_sessions().is_empty());
+            assert_eq!(failed.shutdown_calls(), 0);
+        }
+    }
+
+    #[gpui::test]
+    async fn test_delete_session_business_error_keeps_connection(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", serde_json::json!({})).await;
+        cx.update(|cx| {
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+            agent::ThreadStore::init_global(cx);
+        });
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        let store = cx.new(|cx| AgentConnectionStore::new(project.clone(), cx));
+        let connection = StubAgentConnection::new().with_session_deletion();
+        connection.set_next_delete_error(anyhow::anyhow!("permission denied"));
+        let metadata = cx.read(|cx| deletion_metadata(&project, cx));
+        let entry = store.update(cx, |store, cx| {
+            let entry = cx.new(|_| {
+                AgentConnectionEntry::Connected(AgentConnectedState {
+                    connection: Rc::new(connection.clone()),
+                })
+            });
+            store.entries.insert(Agent::Stub, entry.clone());
+            entry
+        });
+        assert!(
+            store
+                .update(cx, |store, cx| store.delete_session(&metadata, None, cx))
+                .await
+                .is_err()
+        );
+        store.read_with(cx, |store, _| {
+            assert_eq!(store.entry(&Agent::Stub), Some(&entry))
+        });
+        assert!(connection.deleted_sessions().is_empty());
+    }
 
     #[gpui::test]
     async fn test_connection_owner_shutdown_includes_replaced_connections(cx: &mut TestAppContext) {
